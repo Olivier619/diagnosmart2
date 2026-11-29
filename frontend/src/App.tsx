@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useMemo, type CSSProperties, type DragEven
 import axios from 'axios';
 import { FileText, Upload, X, KeyRound, CheckCircle2, AlertTriangle, Sparkles, Stethoscope, ChevronDown, ChevronUp } from 'lucide-react';
 import { apiService } from './services/api';
+import { compressImageToFile } from './utils/compressImage';
 import type {
   EnrichedDisease,
   PatientProfile,
@@ -44,7 +45,8 @@ const OPENROUTER_MODEL_PRESETS = [
 
 const ACCEPTED_FILE_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.docx', '.txt', '.md', '.csv', '.json'];
 const MAX_FILES = 3;
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} o`;
@@ -233,38 +235,43 @@ function App() {
     }
   };
 
-  const addFiles = (incoming: FileList | File[]) => {
-    setErrorMessage(null);
-    const nextFiles = [...uploadedFiles];
+const addFiles = async (incoming: FileList | File[]) => {
+  setErrorMessage(null);
+  const nextFiles = [...uploadedFiles];
 
-    for (const file of Array.from(incoming)) {
-      if (nextFiles.length >= MAX_FILES) {
-        setErrorMessage(`Vous pouvez joindre au maximum ${MAX_FILES} fichiers par analyse.`);
-        break;
-      }
-
-      const lower = file.name.toLowerCase();
-      const hasValidExt = ACCEPTED_FILE_EXTENSIONS.some(ext => lower.endsWith(ext));
-      if (!hasValidExt) {
-        setErrorMessage(
-          `Format non supporté pour "${file.name}". Formats acceptés : PDF, PNG, JPG, WEBP, DOCX, TXT, CSV.`
-        );
-        continue;
-      }
-
-      if (file.size > MAX_FILE_SIZE_BYTES) {
-        setErrorMessage(`Le fichier "${file.name}" dépasse la limite de 10 Mo.`);
-        continue;
-      }
-
-      const alreadyAdded = nextFiles.some(f => f.name === file.name && f.size === file.size);
-      if (!alreadyAdded) {
-        nextFiles.push(file);
+  for (const original of Array.from(incoming)) {
+    if (nextFiles.length >= MAX_FILES) {
+      setErrorMessage(`Vous pouvez joindre au maximum ${MAX_FILES} fichiers par analyse.`);
+      break;
+    }
+    const lower = original.name.toLowerCase();
+    const hasValidExt = ACCEPTED_FILE_EXTENSIONS.some(ext => lower.endsWith(ext));
+    if (!hasValidExt) {
+      setErrorMessage(`Format non supporté pour "${original.name}". Formats acceptés : PDF, PNG, JPG, WEBP, DOCX, TXT, CSV.`);
+      continue;
+    }
+    let file = original;
+    if (/\.(png|jpe?g|webp)$/.test(lower)) {
+      try {
+        file = await compressImageToFile(original);
+      } catch {
+        file = original;
       }
     }
-
-    setUploadedFiles(nextFiles);
-  };
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setErrorMessage(`Le fichier "${original.name}" dépasse la limite de 4 Mo.`);
+      continue;
+    }
+    const total = nextFiles.reduce((sum, f) => sum + f.size, 0) + file.size;
+    if (total > MAX_TOTAL_BYTES) {
+      setErrorMessage('Taille totale des fichiers limitée à 4 Mo.');
+      continue;
+    }
+    const alreadyAdded = nextFiles.some(f => f.name === file.name && f.size === file.size);
+    if (!alreadyAdded) nextFiles.push(file);
+  }
+  setUploadedFiles(nextFiles);
+};
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
