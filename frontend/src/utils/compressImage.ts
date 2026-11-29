@@ -1,8 +1,8 @@
-export async function compressImage(
+export async function compressImageToFile(
   file: File,
-  maxSize = 1600,
-  quality = 0.7
-): Promise<string> {
+  maxSize = 1800,
+  quality = 0.75
+): Promise<File> {
   const bitmap = await createImageBitmap(file);
   const scale = Math.min(1, maxSize / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement('canvas');
@@ -12,5 +12,9 @@ export async function compressImage(
   ctx.fillStyle = '#fff';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL('image/jpeg', quality);
+  const blob: Blob = await new Promise((resolve, reject) =>
+    canvas.toBlob(b => (b ? resolve(b) : reject(new Error('Compression impossible'))), 'image/jpeg', quality)
+  );
+  const newName = file.name.replace(/\.[^.]+$/, '') + '.jpg';
+  return new File([blob], newName, { type: 'image/jpeg' });
 }
