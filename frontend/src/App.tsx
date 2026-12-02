@@ -1,8 +1,48 @@
-import { useState, useEffect, useRef, useMemo, type CSSProperties, type DragEvent, type ChangeEvent } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback, type CSSProperties, type DragEvent, type ChangeEvent } from 'react';
 import axios from 'axios';
-import { FileText, Upload, X, KeyRound, CheckCircle2, AlertTriangle, Sparkles, Stethoscope, ChevronDown, ChevronUp } from 'lucide-react';
+import {
+  FileText,
+  Upload,
+  X,
+  KeyRound,
+  CheckCircle2,
+  AlertTriangle,
+  Sparkles,
+  Stethoscope,
+  ChevronDown,
+  ChevronUp,
+  Camera,
+  Image as ImageIcon,
+  Save,
+  FolderOpen,
+  FileDown,
+  Trash2,
+  RotateCcw,
+  Download
+} from 'lucide-react';
 import { apiService } from './services/api';
-import { compressImageToFile } from './utils/compressImage';
+import {
+  DESKTOP_ACCEPT_ATTR,
+  MAX_FILES,
+  VERCEL_SAFE_TOTAL_BYTES,
+  prepareFileForUpload
+} from './utils/fileUpload';
+import {
+  clearAutosaveDossier,
+  deleteSavedDossier,
+  deserializeFiles,
+  exportDossierToJsonFile,
+  importDossierFromJsonFile,
+  listSavedDossiers,
+  loadAutosaveDossier,
+  loadSavedDossier,
+  saveAutosaveDossier,
+  saveNamedDossier,
+  type DossierStateSnapshot,
+  type DossierSummary,
+  type StoredDossierRecord
+} from './utils/dossierStorage';
+import { exportDossierToPdf } from './utils/pdfExport';
 import type {
   EnrichedDisease,
   PatientProfile,
@@ -42,11 +82,6 @@ const OPENROUTER_MODEL_PRESETS = [
   { value: 'anthropic/claude-3.5-sonnet', label: 'Anthropic Claude 3.5 Sonnet (Multimodal)' },
   { value: 'meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B Instruct (:free - Texte & PDF texte)' }
 ];
-
-const ACCEPTED_FILE_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.docx', '.txt', '.md', '.csv', '.json'];
-const MAX_FILES = 3;
-const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} o`;
@@ -112,10 +147,11 @@ function App() {
   const [symptomInput, setSymptomInput] = useState('');
   const containerRef = useRef<HTMLDivElement | null>(null);
   const modeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [selectedSymptoms, setSelectedSymptoms] = useState<SymptomDetail[]>([]);
   const [uploadedFiles, setUploadedFiles] = useState<File[]>([]);
+  const [isProcessingFiles, setIsProcessingFiles] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [reportNotes, setReportNotes] = useState('');
   const [isDragging, setIsDragging] = useState(false);
 
@@ -152,6 +188,18 @@ function App() {
   const [showAiSettings, setShowAiSettings] = useState<boolean>(false);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
   const [backendReachable, setBackendReachable] = useState<boolean>(true);
+
+  // Sauvegarde / Reprise de dossiers & Export PDF
+  const [savedDossiers, setSavedDossiers] = useState<DossierSummary[]>([]);
+  const [showDossiersPanel, setShowDossiersPanel] = useState<boolean>(false);
+  const [showSavePrompt, setShowSavePrompt] = useState<boolean>(false);
+  const [dossierNameInput, setDossierNameInput] = useState<string>('');
+  const [dossierNotice, setDossierNotice] = useState<string | null>(null);
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
+  const [lastEmergencyInfo, setLastEmergencyInfo] = useState<{ isEmergency: boolean; reason?: string }>({
+    isEmergency: false
+  });
+  const autosaveReadyRef = useRef<boolean>(false);
 
   const bmi = useMemo(() => {
     if (weight > 0 && height > 0) {
@@ -211,6 +259,214 @@ function App() {
     return () => window.removeEventListener('resize', setModeSize);
   }, [MODE_TEXT_HEIGHT]);
 
+  const buildCurrentSnapshot = useCallback((): DossierStateSnapshot => ({
+    profile: {
+      age: age || undefined,
+      gender: gender || undefined,
+      weight: weight || undefined,
+      height: height || undefined,
+      bmi: bmi || undefined,
+      medicalHistory: medicalHistory.length > 0 ? medicalHistory : undefined,
+      allergies: allergies.length > 0 ? allergies : undefined
+    },
+    symptoms: selectedSymptoms,
+    files: uploadedFiles,
+    reportNotes,
+    results,
+    reportAnalysis,
+    analysisWarnings,
+    usedModelInfo,
+    disclaimer,
+    isEmergency: lastEmergencyInfo.isEmergency,
+    emergencyReason: lastEmergencyInfo.reason
+  }), [
+    age,
+    gender,
+    weight,
+    height,
+    bmi,
+    medicalHistory,
+    allergies,
+    selectedSymptoms,
+    uploadedFiles,
+    reportNotes,
+    results,
+    reportAnalysis,
+    analysisWarnings,
+    usedModelInfo,
+    disclaimer,
+    lastEmergencyInfo
+  ]);
+
+  const applyDossierRecord = useCallback((record: StoredDossierRecord) => {
+    const p = record.profile || {};
+    setAge(p.age ?? 30);
+    setGender(p.gender ?? '');
+    setWeight(p.weight ?? 0);
+    setHeight(p.height ?? 0);
+    setMedicalHistory(Array.isArray(p.medicalHistory) ? p.medicalHistory : []);
+    setAllergies(Array.isArray(p.allergies) ? p.allergies : []);
+    setSelectedSymptoms(Array.isArray(record.symptoms) ? record.symptoms : []);
+    setUploadedFiles(deserializeFiles(record.files || []));
+    setReportNotes(record.reportNotes || '');
+    setResults(record.results ?? null);
+    setReportAnalysis(record.reportAnalysis ?? null);
+    setAnalysisWarnings(Array.isArray(record.analysisWarnings) ? record.analysisWarnings : []);
+    setUsedModelInfo(record.usedModelInfo ?? null);
+    setDisclaimer(record.disclaimer || '');
+    setLastEmergencyInfo({
+      isEmergency: Boolean(record.isEmergency),
+      reason: record.emergencyReason
+    });
+    setSessionId(null);
+    setErrorMessage(null);
+    setFileError(null);
+  }, []);
+
+  // Charger les dossiers sauvegardés et reprendre automatiquement le dernier brouillon
+  useEffect(() => {
+    let cancelled = false;
+    const initDossiers = async () => {
+      try {
+        const [list, draft] = await Promise.all([listSavedDossiers(), loadAutosaveDossier()]);
+        if (cancelled) return;
+        setSavedDossiers(list);
+
+        if (draft) {
+          const hasDraftContent =
+            (draft.symptoms && draft.symptoms.length > 0) ||
+            (draft.files && draft.files.length > 0) ||
+            Boolean(draft.reportNotes && draft.reportNotes.trim()) ||
+            Boolean(draft.results && draft.results.length > 0) ||
+            Boolean(draft.profile?.gender) ||
+            Boolean(draft.profile?.medicalHistory?.length) ||
+            Boolean(draft.profile?.allergies?.length);
+
+          if (hasDraftContent) {
+            applyDossierRecord(draft);
+            setDossierNotice('Session précédente restaurée automatiquement (symptômes et rapports conservés).');
+          }
+        }
+      } catch {
+        // Ignore storage read errors
+      } finally {
+        if (!cancelled) {
+          autosaveReadyRef.current = true;
+        }
+      }
+    };
+    void initDossiers();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyDossierRecord]);
+
+  // Sauvegarde automatique du brouillon à chaque modification
+  useEffect(() => {
+    if (!autosaveReadyRef.current) return;
+    const snapshot = buildCurrentSnapshot();
+    const timer = window.setTimeout(() => {
+      void saveAutosaveDossier(snapshot);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [buildCurrentSnapshot]);
+
+  const handleSaveNamedDossier = async () => {
+    setErrorMessage(null);
+    try {
+      const snapshot = buildCurrentSnapshot();
+      const defaultTitle =
+        selectedSymptoms.length > 0
+          ? `${selectedSymptoms.slice(0, 2).map(s => s.name).join(', ')} (${new Date().toLocaleDateString('fr-FR')})`
+          : `Dossier du ${new Date().toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}`;
+      const summary = await saveNamedDossier(dossierNameInput.trim() || defaultTitle, snapshot);
+      setSavedDossiers(prev => [summary, ...prev]);
+      setDossierNameInput('');
+      setShowSavePrompt(false);
+      setShowDossiersPanel(true);
+      setDossierNotice(`Dossier "${summary.name}" sauvegardé pour reprise ultérieure.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Impossible de sauvegarder le dossier.');
+    }
+  };
+
+  const handleResumeDossier = async (id: string) => {
+    setErrorMessage(null);
+    try {
+      const record = await loadSavedDossier(id);
+      if (!record) {
+        setErrorMessage('Ce dossier sauvegardé est introuvable.');
+        return;
+      }
+      applyDossierRecord(record);
+      setShowDossiersPanel(false);
+      setDossierNotice(`Dossier "${record.name}" rechargé (symptômes, profil et rapports restaurés).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Impossible de charger le dossier.');
+    }
+  };
+
+  const handleDeleteDossier = async (id: string) => {
+    await deleteSavedDossier(id);
+    setSavedDossiers(prev => prev.filter(d => d.id !== id));
+  };
+
+  const handleExportPdf = async (snapshotOverride?: DossierStateSnapshot, title?: string) => {
+    setIsExportingPdf(true);
+    setErrorMessage(null);
+    try {
+      await exportDossierToPdf(snapshotOverride || buildCurrentSnapshot(), title);
+      setDossierNotice('PDF généré et téléchargé avec succès.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Erreur lors de la génération du PDF.');
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleExportSavedPdf = async (id: string) => {
+    const record = await loadSavedDossier(id);
+    if (!record) return;
+    const snapshot: DossierStateSnapshot = {
+      profile: record.profile || {},
+      symptoms: record.symptoms || [],
+      files: deserializeFiles(record.files || []),
+      reportNotes: record.reportNotes || '',
+      results: record.results ?? null,
+      reportAnalysis: record.reportAnalysis ?? null,
+      analysisWarnings: record.analysisWarnings || [],
+      usedModelInfo: record.usedModelInfo ?? null,
+      disclaimer: record.disclaimer || '',
+      isEmergency: record.isEmergency,
+      emergencyReason: record.emergencyReason
+    };
+    await handleExportPdf(snapshot, record.name);
+  };
+
+  const handleExportJson = async () => {
+    setErrorMessage(null);
+    try {
+      await exportDossierToJsonFile(dossierNameInput.trim() || 'Sauvegarde DiagnoSmart', buildCurrentSnapshot());
+      setDossierNotice('Fichier de sauvegarde (.json) téléchargé.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Impossible d’exporter le fichier de sauvegarde.');
+    }
+  };
+
+  const handleImportJson = async (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = e.target.files?.[0];
+    e.target.value = '';
+    if (!picked) return;
+    setErrorMessage(null);
+    try {
+      const record = await importDossierFromJsonFile(picked);
+      applyDossierRecord(record);
+      setDossierNotice(`Sauvegarde "${record.name}" importée et restaurée.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Impossible d’importer cette sauvegarde.');
+    }
+  };
+
   const toggleDarkMode = () => {
     const newMode = !darkMode;
     setDarkMode(newMode);
@@ -235,70 +491,85 @@ function App() {
     }
   };
 
-const addFiles = async (incoming: FileList | File[]) => {
-  setErrorMessage(null);
-  const nextFiles = [...uploadedFiles];
+  const isAndroid = useMemo(
+    () => typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent),
+    []
+  );
 
-  for (const original of Array.from(incoming)) {
-    if (nextFiles.length >= MAX_FILES) {
-      setErrorMessage(`Vous pouvez joindre au maximum ${MAX_FILES} fichiers par analyse.`);
-      break;
-    }
-    const lower = original.name.toLowerCase();
-    const hasValidExt = ACCEPTED_FILE_EXTENSIONS.some(ext => lower.endsWith(ext));
-    if (!hasValidExt) {
-      setErrorMessage(`Format non supporté pour "${original.name}". Formats acceptés : PDF, PNG, JPG, WEBP, DOCX, TXT, CSV.`);
-      continue;
-    }
-    let file = original;
-    if (/\.(png|jpe?g|webp)$/.test(lower)) {
-      try {
-        file = await compressImageToFile(original);
-      } catch {
-        file = original;
+  const totalUploadedBytes = useMemo(
+    () => uploadedFiles.reduce((sum, f) => sum + f.size, 0),
+    [uploadedFiles]
+  );
+
+  const addFiles = async (incoming: File[]) => {
+    if (incoming.length === 0) return;
+    setErrorMessage(null);
+    setFileError(null);
+    setIsProcessingFiles(true);
+
+    try {
+      const nextFiles = [...uploadedFiles];
+      const errors: string[] = [];
+
+      for (const rawFile of incoming) {
+        if (nextFiles.length >= MAX_FILES) {
+          errors.push(`Vous pouvez joindre au maximum ${MAX_FILES} fichiers par analyse.`);
+          break;
+        }
+
+        try {
+          const prepared = await prepareFileForUpload(rawFile);
+          const alreadyAdded = nextFiles.some(
+            f => f.name === prepared.name && f.size === prepared.size
+          );
+          if (!alreadyAdded) {
+            nextFiles.push(prepared);
+          }
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : `Impossible d'importer "${rawFile.name}".`);
+        }
       }
-    }
-    if (file.size > MAX_FILE_SIZE_BYTES) {
-      setErrorMessage(`Le fichier "${original.name}" dépasse la limite de 4 Mo.`);
-      continue;
-    }
-    const total = nextFiles.reduce((sum, f) => sum + f.size, 0) + file.size;
-    if (total > MAX_TOTAL_BYTES) {
-      setErrorMessage('Taille totale des fichiers limitée à 4 Mo.');
-      continue;
-    }
-    const alreadyAdded = nextFiles.some(f => f.name === file.name && f.size === file.size);
-    if (!alreadyAdded) nextFiles.push(file);
-  }
-  setUploadedFiles(nextFiles);
-};
 
-  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      addFiles(e.target.files);
-      e.target.value = '';
+      setUploadedFiles(nextFiles);
+      if (errors.length > 0) {
+        const msg = errors.join(' ');
+        setFileError(msg);
+        setErrorMessage(msg);
+      }
+    } finally {
+      setIsProcessingFiles(false);
     }
   };
 
-  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (picked.length > 0) {
+      void addFiles(picked);
+    }
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     setIsDragging(true);
   };
 
-  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+  const handleDragLeave = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     setIsDragging(false);
   };
 
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+  const handleDrop = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      addFiles(e.dataTransfer.files);
+    const dropped = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (dropped.length > 0) {
+      void addFiles(dropped);
     }
   };
 
   const removeFile = (index: number) => {
+    setFileError(null);
     setUploadedFiles(prev => prev.filter((_, idx) => idx !== index));
   };
 
@@ -365,9 +636,10 @@ const addFiles = async (incoming: FileList | File[]) => {
     selectedSymptoms.length > 0 || uploadedFiles.length > 0 || reportNotes.trim().length > 0;
 
   const handleAnalyze = async () => {
-    if (!canAnalyze || loading) return;
+    if (!canAnalyze || loading || isProcessingFiles) return;
     setLoading(true);
     setErrorMessage(null);
+    setFileError(null);
 
     try {
       const profile: PatientProfile = {
@@ -395,6 +667,10 @@ const addFiles = async (incoming: FileList | File[]) => {
       setAnalysisWarnings(data.warnings || []);
       setUsedModelInfo({ provider: data.providerUsed, model: data.modelUsed });
       setDisclaimer(data.disclaimer || '');
+      setLastEmergencyInfo({
+        isEmergency: Boolean(data.isEmergency),
+        reason: data.emergencyReason
+      });
 
       if (data.isEmergency) {
         setEmergencyMessage(data.emergencyReason || 'Symptômes ou résultats critiques détectés');
@@ -403,11 +679,23 @@ const addFiles = async (incoming: FileList | File[]) => {
     } catch (err: unknown) {
       if (axios.isAxiosError(err)) {
         const backendError = err.response?.data?.error;
-        setErrorMessage(
-          typeof backendError === 'string'
-            ? backendError
-            : `Erreur serveur (${err.response?.status || 'réseau'}): ${err.message}`
-        );
+        if (err.response?.status === 413) {
+          const msg =
+            'Les fichiers envoyés sont trop volumineux (limite serveur ~4,5 Mo au total). Retirez un fichier ou réduisez la taille du PDF.';
+          setFileError(msg);
+          setErrorMessage(msg);
+        } else if (!err.response && uploadedFiles.length > 0 && totalUploadedBytes > VERCEL_SAFE_TOTAL_BYTES) {
+          const msg =
+            'Envoi bloqué : la taille totale des fichiers dépasse probablement la limite serveur (~4,5 Mo). Essayez avec moins de fichiers ou un PDF plus léger.';
+          setFileError(msg);
+          setErrorMessage(msg);
+        } else {
+          setErrorMessage(
+            typeof backendError === 'string'
+              ? backendError
+              : `Erreur serveur (${err.response?.status || 'réseau'}): ${err.message}`
+          );
+        }
       } else {
         setErrorMessage(err instanceof Error ? err.message : "Erreur lors de l'analyse");
       }
@@ -676,6 +964,195 @@ const addFiles = async (incoming: FileList | File[]) => {
                   }}
                 />
               </div>
+            </div>
+          )}
+        </div>
+
+        {/* Barre Sauvegarde, Reprise & Export PDF */}
+        <div className="mb-6 card rounded-xl p-4 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSavePrompt(prev => !prev)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-2 rounded-lg border transition-colors hover:border-teal-500"
+                style={{
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-primary)',
+                  backgroundColor: 'var(--bg-tertiary)'
+                }}>
+                <Save className="w-3.5 h-3.5 text-teal-500" />
+                <span>Sauvegarder pour plus tard</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowDossiersPanel(prev => !prev)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-2 rounded-lg border transition-colors hover:border-teal-500"
+                style={{
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-primary)',
+                  backgroundColor: 'var(--bg-tertiary)'
+                }}>
+                <FolderOpen className="w-3.5 h-3.5 text-teal-500" />
+                <span>Mes dossiers ({savedDossiers.length})</span>
+                {showDossiersPanel ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleExportJson()}
+                title="Télécharger un fichier de sauvegarde (.json) transférable sur un autre appareil"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-2 rounded-lg border transition-colors hover:border-teal-500"
+                style={{
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-primary)',
+                  backgroundColor: 'var(--bg-tertiary)'
+                }}>
+                <Download className="w-3.5 h-3.5 text-cyan-500" />
+                <span>Exporter (.json)</span>
+              </button>
+
+              <label
+                htmlFor="import-dossier-json"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-2 rounded-lg border cursor-pointer transition-colors hover:border-teal-500"
+                style={{
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-primary)',
+                  backgroundColor: 'var(--bg-tertiary)'
+                }}>
+                <RotateCcw className="w-3.5 h-3.5 text-cyan-500" />
+                <span>Importer (.json)</span>
+              </label>
+              <input
+                id="import-dossier-json"
+                type="file"
+                accept=".json,application/json"
+                onChange={handleImportJson}
+                className="sr-only"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleExportPdf()}
+              disabled={isExportingPdf}
+              className="inline-flex items-center gap-1.5 text-xs font-bold px-3.5 py-2 rounded-lg text-white shadow-sm transition-all hover:opacity-95"
+              style={{
+                background: 'linear-gradient(135deg, #0d9488, #0891b2)'
+              }}>
+              <FileDown className="w-4 h-4" />
+              <span>{isExportingPdf ? 'Génération PDF...' : 'Tout sauvegarder en PDF'}</span>
+            </button>
+          </div>
+
+          {showSavePrompt && (
+            <div className="mt-3 pt-3 border-t flex flex-wrap items-center gap-2" style={{ borderColor: 'var(--border)' }}>
+              <input
+                type="text"
+                value={dossierNameInput}
+                onChange={e => setDossierNameInput(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleSaveNamedDossier();
+                  }
+                }}
+                placeholder="Nom du dossier (ex: Bilan sanguin décembre)"
+                className="flex-1 min-w-[200px] p-2 rounded-lg text-xs border"
+                style={{
+                  backgroundColor: 'var(--bg-secondary)',
+                  color: 'var(--text-primary)',
+                  borderColor: 'var(--border)'
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => void handleSaveNamedDossier()}
+                className="px-3.5 py-2 rounded-lg text-xs font-bold text-white bg-teal-600 hover:bg-teal-700">
+                Enregistrer
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSavePrompt(false)}
+                className="px-3 py-2 rounded-lg text-xs border"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}>
+                Annuler
+              </button>
+            </div>
+          )}
+
+          {showDossiersPanel && (
+            <div className="mt-3 pt-3 border-t space-y-2" style={{ borderColor: 'var(--border)' }}>
+              {savedDossiers.length === 0 ? (
+                <p className="text-xs" style={{ color: 'var(--text-tertiary)' }}>
+                  Aucun dossier enregistré pour l&apos;instant. Cliquez sur &laquo; Sauvegarder pour plus tard &raquo; pour mémoriser vos symptômes, votre profil, vos rapports joints et vos résultats.
+                </p>
+              ) : (
+                savedDossiers.map(item => (
+                  <div
+                    key={item.id}
+                    className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg border text-xs"
+                    style={{
+                      backgroundColor: 'var(--bg-secondary)',
+                      borderColor: 'var(--border)'
+                    }}>
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                        {item.name}
+                      </div>
+                      <div className="text-[11px] flex flex-wrap gap-2" style={{ color: 'var(--text-tertiary)' }}>
+                        <span>{new Date(item.savedAt).toLocaleString('fr-FR')}</span>
+                        <span>• {item.symptomCount} symptôme(s)</span>
+                        <span>• {item.fileNames.length} fichier(s)</span>
+                        {item.hasResults && <span className="text-teal-600 dark:text-teal-400">• Avec analyse</span>}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleResumeDossier(item.id)}
+                        className="px-2.5 py-1.5 rounded-md font-semibold text-white bg-teal-600 hover:bg-teal-700">
+                        Reprendre
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleExportSavedPdf(item.id)}
+                        className="px-2.5 py-1.5 rounded-md border font-medium hover:border-teal-500"
+                        style={{ borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                        title="Télécharger en PDF">
+                        PDF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteDossier(item.id)}
+                        className="p-1.5 rounded-md text-red-500 hover:text-red-700"
+                        title="Supprimer ce dossier"
+                        aria-label={`Supprimer ${item.name}`}>
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {dossierNotice && (
+            <div
+              className="mt-3 p-2.5 rounded-lg border-l-4 border-teal-500 text-xs flex items-center justify-between gap-2"
+              style={{
+                backgroundColor: darkMode ? 'rgba(20, 184, 166, 0.12)' : '#f0fdfa',
+                color: darkMode ? '#5eead4' : '#0f766e'
+              }}>
+              <span>{dossierNotice}</span>
+              <button
+                type="button"
+                onClick={() => setDossierNotice(null)}
+                aria-label="Fermer la notification"
+                className="p-0.5 opacity-80 hover:opacity-100">
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
         </div>
@@ -966,20 +1443,12 @@ const addFiles = async (incoming: FileList | File[]) => {
                 Importez un compte-rendu, bilan sanguin ou ordonnance (PDF, photo/scan, Word, texte).
               </p>
 
-              <div
+              <label
+                htmlFor="medical-file-input"
                 onDragOver={handleDragOver}
                 onDragLeave={handleDragLeave}
                 onDrop={handleDrop}
-                onClick={() => fileInputRef.current?.click()}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    fileInputRef.current?.click();
-                  }
-                }}
-                className={`border-2 border-dashed rounded-xl p-4 text-center cursor-pointer transition-all ${
+                className={`block border-2 border-dashed rounded-xl p-4 text-center cursor-pointer transition-all ${
                   isDragging
                     ? 'border-teal-500 bg-teal-500/10'
                     : 'hover:border-teal-500'
@@ -990,20 +1459,76 @@ const addFiles = async (incoming: FileList | File[]) => {
                 }}>
                 <Upload className="w-7 h-7 mx-auto mb-2 text-teal-500" />
                 <p className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Glissez vos fichiers ici ou cliquez pour choisir
+                  {isProcessingFiles
+                    ? 'Préparation et optimisation des fichiers...'
+                    : 'Appuyez ici pour choisir un document ou glissez vos fichiers'}
                 </p>
                 <p className="text-[11px] mt-1" style={{ color: 'var(--text-tertiary)' }}>
-                  PDF, PNG, JPG, WEBP, DOCX, TXT (max {MAX_FILES} fichiers, 10 Mo/fichier)
+                  PDF, PNG, JPG, WEBP, DOCX, TXT (max {MAX_FILES} fichiers ; photos optimisées automatiquement)
                 </p>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  accept={ACCEPTED_FILE_EXTENSIONS.join(',')}
-                  onChange={handleFileInputChange}
-                  className="hidden"
-                />
+              </label>
+
+              <input
+                id="medical-file-input"
+                type="file"
+                multiple
+                accept={isAndroid ? '*/*' : DESKTOP_ACCEPT_ATTR}
+                onChange={handleFileInputChange}
+                className="sr-only"
+              />
+              <input
+                id="medical-gallery-input"
+                type="file"
+                multiple
+                accept="image/*"
+                onChange={handleFileInputChange}
+                className="sr-only"
+              />
+              <input
+                id="medical-camera-input"
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={handleFileInputChange}
+                className="sr-only"
+              />
+
+              <div className="grid grid-cols-2 gap-2 mt-2.5">
+                <label
+                  htmlFor="medical-gallery-input"
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer transition-all hover:border-teal-500"
+                  style={{
+                    backgroundColor: 'var(--bg-secondary)',
+                    color: 'var(--text-primary)',
+                    borderColor: 'var(--border)'
+                  }}>
+                  <ImageIcon className="w-4 h-4 text-teal-500 flex-shrink-0" />
+                  <span>Galerie / Photos</span>
+                </label>
+                <label
+                  htmlFor="medical-camera-input"
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer transition-all hover:border-teal-500"
+                  style={{
+                    backgroundColor: 'var(--bg-secondary)',
+                    color: 'var(--text-primary)',
+                    borderColor: 'var(--border)'
+                  }}>
+                  <Camera className="w-4 h-4 text-teal-500 flex-shrink-0" />
+                  <span>Prendre une photo</span>
+                </label>
               </div>
+
+              {fileError && (
+                <div
+                  className="mt-3 p-2.5 rounded-lg border-l-4 border-red-500 text-xs flex items-start gap-2"
+                  style={{
+                    backgroundColor: darkMode ? 'rgba(239, 68, 68, 0.14)' : '#fef2f2',
+                    color: darkMode ? '#fca5a5' : '#b91c1c'
+                  }}>
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                  <span>{fileError}</span>
+                </div>
+              )}
 
               {uploadedFiles.length > 0 && (
                 <div className="mt-3 space-y-2">
@@ -1036,6 +1561,11 @@ const addFiles = async (incoming: FileList | File[]) => {
                       </button>
                     </div>
                   ))}
+                  {totalUploadedBytes > VERCEL_SAFE_TOTAL_BYTES && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      ⚠️ Taille totale ({formatBytes(totalUploadedBytes)}) élevée : sur la version en ligne, la limite d&apos;envoi est d&apos;environ 4,5 Mo.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -1062,12 +1592,12 @@ const addFiles = async (incoming: FileList | File[]) => {
             <button
               type="button"
               onClick={handleAnalyze}
-              disabled={!canAnalyze || loading}
-              className={`w-full py-4 rounded-xl font-bold text-white text-lg transition-all shadow-lg btn-3d btn-analyze ${!canAnalyze || loading
+              disabled={!canAnalyze || loading || isProcessingFiles}
+              className={`w-full py-4 rounded-xl font-bold text-white text-lg transition-all shadow-lg btn-3d btn-analyze ${!canAnalyze || loading || isProcessingFiles
                 ? 'bg-gray-300 dark:bg-gray-700 cursor-not-allowed'
                 : 'animated-gradient hover:shadow-2xl glow-effect'
                 }`}>
-              {loading ? '🔬 Analyse en cours...' : '🔬 Lancer le Diagnostic'}
+              {loading ? '🔬 Analyse en cours...' : isProcessingFiles ? '⏳ Optimisation des fichiers...' : '🔬 Lancer le Diagnostic'}
             </button>
           </div>
 
@@ -1084,22 +1614,48 @@ const addFiles = async (incoming: FileList | File[]) => {
                       </p>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setResults(null);
-                      setReportAnalysis(null);
-                      setAnalysisWarnings([]);
-                      setUsedModelInfo(null);
-                      setSelectedSymptoms([]);
-                      setUploadedFiles([]);
-                      setReportNotes('');
-                      setSessionId(null);
-                    }}
-                    className="text-sm card px-4 py-2 rounded-lg hover:shadow-md transition-all"
-                  >
-                    Nouvelle analyse
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleExportPdf()}
+                      disabled={isExportingPdf}
+                      className="inline-flex items-center gap-1.5 text-sm px-3.5 py-2 rounded-lg font-semibold text-white shadow-sm transition-all hover:opacity-95"
+                      style={{
+                        background: 'linear-gradient(135deg, #0d9488, #0891b2)'
+                      }}>
+                      <FileDown className="w-4 h-4" />
+                      <span>{isExportingPdf ? 'PDF...' : 'Sauvegarder en PDF'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSavePrompt(true);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="inline-flex items-center gap-1.5 text-sm card px-3.5 py-2 rounded-lg hover:shadow-md transition-all">
+                      <Save className="w-4 h-4 text-teal-500" />
+                      <span>Sauvegarder</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResults(null);
+                        setReportAnalysis(null);
+                        setAnalysisWarnings([]);
+                        setUsedModelInfo(null);
+                        setLastEmergencyInfo({ isEmergency: false });
+                        setSelectedSymptoms([]);
+                        setUploadedFiles([]);
+                        setFileError(null);
+                        setReportNotes('');
+                        setSessionId(null);
+                        void clearAutosaveDossier();
+                      }}
+                      className="text-sm card px-4 py-2 rounded-lg hover:shadow-md transition-all"
+                    >
+                      Nouvelle analyse
+                    </button>
+                  </div>
                 </div>
 
                 {disclaimer && (

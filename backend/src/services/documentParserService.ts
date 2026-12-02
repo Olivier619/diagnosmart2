@@ -11,8 +11,33 @@ export interface ParsedDocuments {
 }
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+const UNSUPPORTED_RAW_IMAGE_EXTENSIONS = new Set(['.heic', '.heif']);
 const TEXT_EXTENSIONS = new Set(['.txt', '.md', '.csv', '.json']);
 const MAX_TEXT_PER_FILE = 25000;
+
+function sniffMimeFromBuffer(buffer: Buffer): string | null {
+  if (!buffer || buffer.length < 4) return null;
+  if (buffer.slice(0, 5).toString('ascii') === '%PDF-') {
+    return 'application/pdf';
+  }
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+    return 'image/png';
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.slice(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.slice(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  if (buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04) {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  return null;
+}
 
 function getMimeFromExt(ext: string, fallbackMime: string): string {
   switch (ext) {
@@ -42,8 +67,21 @@ export async function parseMedicalDocuments(files: Express.Multer.File[]): Promi
   for (const file of files) {
     const originalName = file.originalname || 'document';
     const ext = path.extname(originalName).toLowerCase();
-    const mime = (file.mimetype || '').toLowerCase();
+    let mime = (file.mimetype || '').toLowerCase().split(';')[0].trim();
+    if (!mime || mime === 'application/octet-stream') {
+      mime = sniffMimeFromBuffer(file.buffer) || mime;
+    }
     result.fileNames.push(originalName);
+
+    if (
+      UNSUPPORTED_RAW_IMAGE_EXTENSIONS.has(ext) ||
+      mime === 'image/heic' ||
+      mime === 'image/heif'
+    ) {
+      throw new Error(
+        `Le format HEIC/HEIF ("${originalName}") doit être converti en JPG ou PNG avant envoi.`
+      );
+    }
 
     // 1. Images (scans, photos d'ordonnance ou de bilan)
     if (IMAGE_EXTENSIONS.has(ext) || mime.startsWith('image/')) {

@@ -7,7 +7,8 @@ import type {
   SymptomDetail
 } from '../types';
 
-const rawApiUrl = (import.meta.env.VITE_API_URL as string) || 'http://localhost:5000/api';
+const defaultApiUrl = import.meta.env.PROD ? '/api' : 'http://localhost:5000/api';
+const rawApiUrl = (import.meta.env.VITE_API_URL as string)?.trim() || defaultApiUrl;
 const API_URL = rawApiUrl.replace(/\/+$/, '').endsWith('/api')
   ? rawApiUrl.replace(/\/+$/, '')
   : `${rawApiUrl.replace(/\/+$/, '')}/api`;
@@ -81,7 +82,8 @@ export const apiService = {
       }
 
       const res = await axios.post<DiagnosisResult>(`${API_URL}/diagnosis/analyze`, formData, {
-        headers
+        headers,
+        timeout: 90000
       });
       return res.data;
     }
